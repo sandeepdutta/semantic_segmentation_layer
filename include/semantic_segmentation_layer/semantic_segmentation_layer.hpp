@@ -185,6 +185,9 @@ class SemanticSegmentationLayer : public nav2_costmap_2d::CostmapLayer
     bool rolling_window_;
     bool was_reset_;
     bool use_approximate_time_sync_;
+    // Local patch: cells written on the last updateBounds (world coordinates by cell key), so a
+    // cell whose tile decayed (the tile map erases emptied tiles) can be reset to default_value_.
+    std::unordered_map<int64_t, std::pair<double, double>> marked_cells_;
     int sensor_data_depth_;
     int combination_method_;
 };

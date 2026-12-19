@@ -37,6 +37,8 @@
  *********************************************************************/
 #include "semantic_segmentation_layer/semantic_segmentation_layer.hpp"
 
+#include <cmath>
+
 #include <algorithm>
 
 #include "nav2_costmap_2d/costmap_math.hpp"
@@ -330,6 +332,14 @@ void SemanticSegmentationLayer::updateBounds(double robot_x, double robot_y, dou
     return;
   }
 
+  // Local patch: cells written this update, keyed by world cell (see marked_cells_)
+  std::unordered_map<int64_t, std::pair<double, double>> marked_now;
+  const double res = getResolution();
+  auto cell_key = [res](double x, double y) {
+    return (static_cast<int64_t>(std::llround(x / res)) << 32) ^
+           (static_cast<int64_t>(std::llround(y / res)) & 0xffffffffLL);
+  };
+
   // Process each tile map one at a time
   for (auto& tile_map_pair : segmentation_tile_maps)
   {
@@ -366,9 +376,26 @@ void SemanticSegmentationLayer::updateBounds(double robot_x, double robot_y, dou
         costmap_[index] = cost_params.base_cost;
       }
       touch(tile_world_coords.x, tile_world_coords.y, min_x, min_y, max_x, max_y);
+      marked_now[cell_key(tile_world_coords.x, tile_world_coords.y)] =
+        {tile_world_coords.x, tile_world_coords.y};
     }
     buffer->unlock();
   }
+
+  // Local patch: give back the cells whose tiles decayed since the last update. Upstream only writes
+  // the cells of live tiles, so a decayed mark kept its cost in this layer's grid for good.
+  for (const auto & kv : marked_cells_)
+  {
+    if (marked_now.count(kv.first)) {
+      continue;
+    }
+    unsigned int mx, my;
+    if (worldToMap(kv.second.first, kv.second.second, mx, my)) {
+      costmap_[getIndex(mx, my)] = default_value_;
+      touch(kv.second.first, kv.second.second, min_x, min_y, max_x, max_y);
+    }
+  }
+  marked_cells_.swap(marked_now);
 
   current_ = true;
 }
