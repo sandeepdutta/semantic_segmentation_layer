@@ -92,17 +92,33 @@ SegmentationBuffer::~SegmentationBuffer() {}
 void SegmentationBuffer::createSegmentationCostMultimap(const vision_msgs::msg::LabelInfo& label_info)
 {
   std::unordered_map<std::string, uint8_t> class_to_id_map;
+  // Classes in label_info that the costmap parameters do not define are ignored. They are
+  // reported in one summary line per buffer: a detector's full class list (81 for COCO) used
+  // to give one line per unused class, per camera, at every start.
+  std::string used, ignored;
+  size_t ignored_count = 0;
+  constexpr size_t kIgnoredNamesShown = 5;
   for (const auto& semantic_class : label_info.class_map)
   {
     const auto& name = semantic_class.class_name;
     if (class_names_cost_map_.find(name) == class_names_cost_map_.end()) {
-      RCLCPP_INFO(logger_, 
-        "CRITICAL ERROR: Class '%s' from label_info is not defined in the costmap parameters! This class will be ignored.", 
-        name.c_str());
+      if (ignored_count < kIgnoredNamesShown) {
+        ignored += (ignored.empty() ? "" : ", ") + name;
+      }
+      ++ignored_count;
       continue;
     }
     class_to_id_map[name] = semantic_class.class_id;
+    used += (used.empty() ? "" : ", ") + name;
   }
+  if (ignored_count > kIgnoredNamesShown) {
+    ignored += ", ...";
+  }
+  RCLCPP_INFO(logger_,
+    "SegmentationBuffer [%s]: using %s from label_info; %zu other class(es) not in the costmap "
+    "parameters ignored%s%s%s",
+    buffer_source_.c_str(), used.empty() ? "no classes" : used.c_str(), ignored_count,
+    ignored_count ? " (" : "", ignored.c_str(), ignored_count ? ")" : "");
   segmentation_cost_multimap_ = std::make_shared<SegmentationCostMultimap>(class_to_id_map, class_names_cost_map_);
 }
 
