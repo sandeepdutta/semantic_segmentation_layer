@@ -150,6 +150,7 @@ void SemanticSegmentationLayer::onInitialize()
       declareParameter(source + "." + class_type + ".mark_confidence", rclcpp::ParameterValue(0));
       declareParameter(source + "." + class_type + ".samples_to_max_cost", rclcpp::ParameterValue(0));
       declareParameter(source + "." + class_type + ".dominant_priority", rclcpp::ParameterValue(false));
+      declareParameter(source + "." + class_type + ".boundary", rclcpp::ParameterValue(0.0));
       
       node->get_parameter(name_ + "." + source + "." + class_type + ".classes", classes_ids);
       if (classes_ids.empty())
@@ -167,6 +168,7 @@ void SemanticSegmentationLayer::onInitialize()
       node->get_parameter(name_ + "." + source + "." + class_type + ".mark_confidence", cost_params.mark_confidence);
       node->get_parameter(name_ + "." + source + "." + class_type + ".samples_to_max_cost", cost_params.samples_to_max_cost);
       node->get_parameter(name_ + "." + source + "." + class_type + ".dominant_priority", cost_params.dominant_priority);
+      node->get_parameter(name_ + "." + source + "." + class_type + ".boundary", cost_params.boundary);
       
       for (auto& class_id : classes_ids)
       {
@@ -315,6 +317,11 @@ void SemanticSegmentationLayer::updateBounds(double robot_x, double robot_y, dou
     return;
   }
 
+  for (auto & buffer : segmentation_buffers_) {
+    buffer->lock();
+    buffer->matchResolution(getResolution());
+    buffer->unlock();
+  }
   std::vector<std::pair<SegmentationTileMap::SharedPtr, SegmentationBuffer::SharedPtr>> segmentation_tile_maps;
   getSegmentationTileMaps(segmentation_tile_maps);
 
@@ -336,8 +343,30 @@ void SemanticSegmentationLayer::updateBounds(double robot_x, double robot_y, dou
   std::unordered_map<int64_t, std::pair<double, double>> marked_now;
   const double res = getResolution();
   auto cell_key = [res](double x, double y) {
-    return (static_cast<int64_t>(std::llround(x / res)) << 32) ^
-           (static_cast<int64_t>(std::llround(y / res)) & 0xffffffffLL);
+    // floor: the coordinates are tile centres (k + 0.5 cells), where rounding would be a toss-up
+    return (static_cast<int64_t>(std::floor(x / res)) << 32) ^
+           (static_cast<int64_t>(std::floor(y / res)) & 0xffffffffLL);
+  };
+
+  // Boundary cells of all tile maps (key -> world coordinates, cost), written after the tiles
+  // themselves: a tile keeps its own cost, and where boundaries overlap the highest cost counts.
+  std::unordered_map<int64_t, std::pair<std::pair<double, double>, unsigned char>> boundary_now;
+  std::unordered_map<int, std::vector<std::pair<int, int>>> discs;  // cell offsets by reach
+  auto disc_for = [&discs, res](double boundary) -> const std::vector<std::pair<int, int>> & {
+    const int key = static_cast<int>(std::lround(boundary * 1000.0));
+    auto it = discs.find(key);
+    if (it == discs.end()) {
+      it = discs.emplace(key, std::vector<std::pair<int, int>>()).first;
+      const int reach = static_cast<int>(std::floor(boundary / res + 1e-6));
+      for (int dy = -reach; dy <= reach; ++dy) {
+        for (int dx = -reach; dx <= reach; ++dx) {
+          if ((dx || dy) && std::hypot(dx, dy) * res <= boundary + 1e-6) {
+            it->second.emplace_back(dx, dy);
+          }
+        }
+      }
+    }
+    return it->second;
   };
 
   // Process each tile map one at a time
@@ -378,8 +407,35 @@ void SemanticSegmentationLayer::updateBounds(double robot_x, double robot_y, dou
       touch(tile_world_coords.x, tile_world_coords.y, min_x, min_y, max_x, max_y);
       marked_now[cell_key(tile_world_coords.x, tile_world_coords.y)] =
         {tile_world_coords.x, tile_world_coords.y};
+      if (cost_params.boundary > 0.0) {
+        const unsigned char cost = costmap_[index];
+        for (const auto & offset : disc_for(cost_params.boundary)) {
+          const double wx = tile_world_coords.x + offset.first * res;
+          const double wy = tile_world_coords.y + offset.second * res;
+          auto & cell = boundary_now[cell_key(wx, wy)];
+          cell.first = {wx, wy};
+          cell.second = std::max(cell.second, cost);
+        }
+      }
     }
     buffer->unlock();
+  }
+
+  // The boundary stays off the robot itself: with somebody standing right beside it, the boundary
+  // would make its own position occupied and the planner could not start. The tiles always count.
+  const double keep_off = layered_costmap_->getInscribedRadius() + 0.05;
+  for (const auto & kv : boundary_now)
+  {
+    unsigned int mx, my;
+    const double wx = kv.second.first.first, wy = kv.second.first.second;
+    if (marked_now.count(kv.first) || std::hypot(wx - robot_x, wy - robot_y) < keep_off ||
+      !worldToMap(wx, wy, mx, my))
+    {
+      continue;
+    }
+    costmap_[getIndex(mx, my)] = kv.second.second;
+    touch(wx, wy, min_x, min_y, max_x, max_y);
+    marked_now[kv.first] = {wx, wy};
   }
 
   // Local patch: give back the cells whose tiles decayed since the last update. Upstream only writes
@@ -574,6 +630,21 @@ SemanticSegmentationLayer::dynamicParametersCallback(
           for (auto & buffer : segmentation_buffers_) {
             if (buffer->getBufferSource() == source) {
               buffer->setMinObstacleDistance(parameter.as_double());
+            }
+          }
+        } else {
+          for (auto & buffer : segmentation_buffers_) {
+            if (buffer->getBufferSource() != source) {
+              continue;
+            }
+            for (auto & class_type : buffer->getClassTypes()) {
+              if (name == name_ + "." + source + "." + class_type + "." + "boundary") {
+                for (auto & class_name : buffer->getClassNamesForType(class_type)) {
+                  CostHeuristicParams cost_params = buffer->getCostForClassName(class_name);
+                  cost_params.boundary = parameter.as_double();
+                  buffer->updateClassMap(class_name, cost_params);
+                }
+              }
             }
           }
         }

@@ -60,6 +60,7 @@ struct CostHeuristicParams
     uint8_t base_cost, max_cost, mark_confidence;
     int samples_to_max_cost;
     bool dominant_priority;
+    double boundary = 0.0;  // m around each marked tile that gets the tile's cost too; 0 = none
 };
 
 /**
@@ -359,6 +360,9 @@ class SegmentationTileMap {
             tile_map_.reserve(1e4);
         }
         SegmentationTileMap(){}
+
+        double getResolution() const { return resolution_; }
+        double getDecayTime() const { return decay_time_; }
 
         // Return iterator to the beginning of the tile_map_
         Iterator begin() { return tile_map_.begin(); }
@@ -753,6 +757,19 @@ class SegmentationBuffer
     SegmentationTileMap::SharedPtr getSegmentationTileMap()
     {
         return temporal_tile_map_;
+    }
+
+    /**
+     * @brief Makes the tiles as large as the costmap's cells. A costmap with a static layer takes
+     * over the map's resolution only after the buffer was made; coarser tiles would leave holes in
+     * the marks. Drops what is buffered when the size changes. Call with the buffer locked.
+     */
+    void matchResolution(double resolution)
+    {
+        if (std::abs(temporal_tile_map_->getResolution() - resolution) > 1e-6) {
+            temporal_tile_map_ = std::make_shared<SegmentationTileMap>(
+                resolution, temporal_tile_map_->getDecayTime());
+        }
     }
 
     CostHeuristicParams getCostForClassId(uint8_t class_id)

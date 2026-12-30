@@ -127,6 +127,7 @@ semantic_segmentation_layer:
       mark_confidence: 0        # Average confidence threshold to apply max_cost
       samples_to_max_cost: 0    # Number of observations needed to apply max_cost
       dominant_priority: False  # If true, this class immediately becomes dominant and clears all other class queues from the tile
+      boundary: 0.0             # m around each tile of this class that gets the tile's cost too (extra distance to keep; left out right around the robot); 0 = none
 ```
 
 ## Authors
